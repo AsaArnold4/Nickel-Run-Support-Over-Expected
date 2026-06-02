@@ -1,0 +1,1301 @@
+---
+title: "Nickel Run Support Over Expected (NRSOE)"
+subtitle: "Why nickel run defense defines the modern NFL — and a tracking-based metric to grade the defenders who decide it"
+author: "Baltimore Ravens — Player Personnel Analytics"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    df-print: paged
+    embed-resources: true
+    theme: cosmo
+jupyter: python3
+execute:
+  warning: false
+  message: false
+---
+
+> **The thesis.** Nickel is no longer a passing-down package — it is the base defense of the
+> modern NFL. As offenses deploy three-receiver personnel on a record share of snaps, defenses
+> keep five defensive backs on the field for a majority of *all* plays, including runs. That
+> makes the slot corner and the down safety the run defenders on roughly half of every
+> opponent's carries, whether or not a defense designed it that way.
+>
+> This document makes the case in two connected parts. **Part I** uses six seasons of
+> play-by-play data to show *why* nickel run defense is now a load-bearing pillar of overall
+> defensive quality. **Part II** turns that team-level insight into a player-grade tool —
+> **Nickel Run Support Over Expected (NRSOE)** — built on NFL Big Data Bowl tracking data to
+> isolate how well an individual slot corner or box safety holds up against the run from a
+> light-box front.
+
+---
+
+# Setup
+
+```{python}
+#| label: setup
+import os, gc, re, warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
+from matplotlib.lines import Line2D
+from scipy import stats as sp_stats
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from sklearn.linear_model import Ridge
+import nflreadpy
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.max_columns", 80)
+pd.set_option("display.width", 170)
+
+# ── Data locations ─────────────────────────────────────────────
+# To run this on your machine, update DATA_DIR to the folder containing
+# plays.csv, player_play.csv, players.csv, games.csv, run_defense_summary.csv,
+# and tracking_week_1.csv … tracking_week_9.csv (NFL Big Data Bowl 2025 files).
+DATA_DIR = Path(r"C:\Users\asaar\Downloads\Ravens_Project\Ravens_Project\data")
+OUT_DIR  = Path(r"C:\Users\asaar\Downloads\Ravens_Project\Ravens_Project\outputs"); OUT_DIR.mkdir(exist_ok=True)
+fp            = lambda name: str(DATA_DIR / name)
+tracking_path = lambda w:    str(DATA_DIR / f"tracking_week_{w}.csv")
+
+# ── Team palette ───────────────────────────────────────────────
+RAVENS_PURPLE = "#241773"
+RAVENS_GOLD   = "#9E7C0C"
+CHARGERS_BLUE = "#0080C6"
+CHARGERS_GOLD = "#FFC20E"
+SEA_GREEN     = "#69BE28"
+SEA_BLUE      = "#002244"
+NEUTRAL_GRAY  = "#6B7280"
+LIGHT_GRAY    = "#F3F4F6"
+OFF_WHITE     = "#FAFAFA"
+RED_ACCENT    = "#DC2626"
+
+plt.rcParams.update({
+    "figure.facecolor":  OFF_WHITE,
+    "axes.facecolor":    LIGHT_GRAY,
+    "axes.edgecolor":    "#D1D5DB",
+    "axes.spines.top":   False,
+    "axes.spines.right": False,
+    "grid.color":        "white",
+    "grid.linewidth":    0.8,
+    "axes.grid":         True,
+    "font.family":       "sans-serif",
+    "font.size":         11,
+    "figure.dpi":        150,
+})
+
+# ── EDA seasons ────────────────────────────────────────────────
+SEASONS = list(range(2020, 2026))
+
+# ── NRSOE model constants ──────────────────────────────────────
+WEEKS        = range(1, 10)
+DB_POSITIONS = ["CB", "FS", "SS", "DB"]
+FRAMES_1S    = 10                       # 10 Hz tracking → 1 second of frames
+
+# Slot/box gating and qualification
+SLOTBOX_DEPTH_MIN, SLOTBOX_DEPTH_MAX, SLOTBOX_WIDTH_MAX = 0.5, 8.0, 14.0
+SLOTBOX_FRAC_MIN, MIN_RUN_SNAPS, MIN_RESID_OBS          = 0.35, 50, 10
+FORCE_WIDTH_MIN                                         = 4.0
+
+# Involvement, tackle radius, and box-count geometry
+TACKLE_RADIUS_YD, INVOLVE_DECAY, ACTIVE_MIN_INVOLVEMENT = 1.5, 5.0, 0.05
+BOX_DEPTH_MAX, BOX_WIDTH_MAX, ENGAGE_RADIUS             = 5.0, 4.0, 2.0
+CLOSE_MIN_DIST                                          = 5.0   # min yards from BC at handoff to grade closing
+
+# Process-feature handles and learned-weight controls
+PROC_Z      = ["trigger_z", "pre_contact_close_z", "leverage_z", "defeat_z", "finish_z"]
+PROC_Z_CORE = ["trigger_z", "pre_contact_close_z", "leverage_z", "finish_z"]
+DEFEAT_WEIGHT_CAP = 0.05
+HAND_W = {"trigger_z": 0.25, "pre_contact_close_z": 0.20, "leverage_z": 0.20,
+          "defeat_z": 0.15, "finish_z": 0.20}
+```
+
+---
+
+# Part I — Why Nickel Run Defense Defines Modern Defense
+
+## Load and merge the league data (2020–2025)
+
+We pull play-by-play and participation data from `nflverse` and merge them on
+`game_id` / `nflverse_game_id` + `play_id`. The participation table carries the
+`defense_personnel` string (e.g. `"4 DL, 2 LB, 2 CB, 1 FS, 1 SS"`), which we use to
+classify each play's defensive package.
+
+```{python}
+#| label: load-data
+#| cache: true
+
+SEASONS = list(range(2020, 2026))
+
+pbp_dfs  = []
+part_dfs = []
+
+for season in SEASONS:
+    print(f"Loading {season}...")
+
+    pbp  = nflreadpy.load_pbp(seasons=[season]).to_pandas()
+    pbp["season"] = season
+    pbp_dfs.append(pbp)
+
+    part = nflreadpy.load_participation(seasons=[season]).to_pandas()
+    part["season"] = season
+    part_dfs.append(part)
+
+pbp_raw  = pd.concat(pbp_dfs,  ignore_index=True)
+part_raw = pd.concat(part_dfs, ignore_index=True)
+
+print(f"\nPBP rows:           {len(pbp_raw):,}")
+print(f"Participation rows: {len(part_raw):,}")
+print(f"Participation cols: {list(part_raw.columns)}")
+```
+
+```{python}
+#| label: merge
+
+raw = pbp_raw.merge(
+    part_raw[["nflverse_game_id", "play_id", "defense_personnel"]],
+    left_on=["game_id", "play_id"],
+    right_on=["nflverse_game_id", "play_id"],
+    how="inner"
+)
+
+print(f"Merged rows: {len(raw):,}")
+print(f"Sample defense_personnel: {raw['defense_personnel'].dropna().iloc[0]}")
+```
+
+## Classify defensive personnel
+
+Counting CB + FS + SS from the `defense_personnel` string gives the number of defensive
+backs on the field: 4 DBs = Base, 5 DBs = Nickel, 6 DBs = Dime. This mirrors the personnel
+logic used in the NRSOE model in Part II.
+
+```{python}
+#| label: classify-personnel
+
+def extract_defense_personnel(s):
+    if not isinstance(s, str):
+        return None
+    cb = re.search(r'(\d+)\s*CB', s)
+    fs = re.search(r'(\d+)\s*FS', s)
+    ss = re.search(r'(\d+)\s*SS', s)
+    db_count = (
+        (int(cb.group(1)) if cb else 0) +
+        (int(fs.group(1)) if fs else 0) +
+        (int(ss.group(1)) if ss else 0)
+    )
+    if db_count == 4:
+        return "Base"
+    elif db_count == 5:
+        return "Nickel"
+    elif db_count == 6:
+        return "Dime"
+    return None
+
+raw["defense_personnel_group"] = raw["defense_personnel"].apply(extract_defense_personnel)
+
+print(raw["defense_personnel_group"].value_counts(dropna=False).head(6))
+```
+
+```{python}
+#| label: filter
+
+PBP_COLS = [
+    "season", "week", "game_id", "play_id",
+    "posteam", "defteam",
+    "play_type", "epa",
+    "down", "ydstogo", "yardline_100",
+    "score_differential",
+    "defense_personnel_group",
+]
+
+df = raw[raw["play_type"].isin(["run", "pass"])].copy()
+df = df[PBP_COLS].dropna(subset=["epa", "defense_personnel_group", "defteam", "season"])
+
+print(f"Clean play rows : {len(df):,}")
+print(f"Seasons present : {sorted(df['season'].unique())}")
+print(df.groupby(["season", "defense_personnel_group"]).size().unstack(fill_value=0))
+```
+
+## Nickel is the new base
+
+The first question is simple: how often is a defense already in nickel when the offense hands
+the ball off? If nickel were purely a passing-down package, its run-defense quality would be a
+secondary concern. The data says the opposite.
+
+```{python}
+#| label: nickel-usage-trend
+
+run_df = df[df["play_type"] == "run"].copy()
+
+pkg_share = (
+    run_df.groupby(["season", "defense_personnel_group"])
+    .size()
+    .reset_index(name="n_plays")
+)
+total_by_season = pkg_share.groupby("season")["n_plays"].transform("sum")
+pkg_share["share"] = pkg_share["n_plays"] / total_by_season
+
+nickel_share = pkg_share[pkg_share["defense_personnel_group"] == "Nickel"].copy()
+base_share   = pkg_share[pkg_share["defense_personnel_group"] == "Base"].copy()
+dime_share   = pkg_share[pkg_share["defense_personnel_group"] == "Dime"].copy()
+
+fig, ax = plt.subplots(figsize=(10, 5.5))
+
+ax.plot(nickel_share["season"], nickel_share["share"] * 100,
+        color=RAVENS_PURPLE, lw=2.5, marker="o", ms=7, label="Nickel (5 DB)")
+ax.plot(base_share["season"],   base_share["share"] * 100,
+        color=NEUTRAL_GRAY, lw=2.5, marker="s", ms=7, label="Base (4 DB)", ls="--")
+ax.plot(dime_share["season"],   dime_share["share"] * 100,
+        color=CHARGERS_BLUE, lw=1.5, marker="^", ms=6, label="Dime (6 DB)", ls=":")
+
+ax.yaxis.set_major_formatter(mtick.PercentFormatter())
+ax.set_xlabel("Season")
+ax.set_ylabel("Share of Run Plays")
+ax.set_title("Defensive Package Usage on Run Plays  |  2020–2025",
+             fontsize=13, fontweight="bold")
+ax.legend(frameon=False)
+
+last = nickel_share.iloc[-1]
+ax.annotate(f"{last['share']*100:.0f}%",
+            xy=(last["season"], last["share"] * 100),
+            xytext=(8, 4), textcoords="offset points",
+            fontsize=10, color=RAVENS_PURPLE, fontweight="bold")
+
+plt.tight_layout()
+plt.show()
+```
+
+> **Takeaway.** Nickel personnel is deployed on roughly half of all NFL run plays, a share
+> that has grown every season since 2020. Nickel is no longer a luxury; it is the default
+> defensive posture — which makes run defense *from that package* a must-have capability, not
+> an edge case.
+
+## Nickel run EPA predicts overall defensive quality
+
+If nickel run defense truly matters, teams that suppress EPA on nickel runs should also rank
+better in overall defensive EPA. We test that at the team-season level across the league, and
+highlight the two coaching trees most relevant to the Ravens' current identity: Mike MacDonald
+(Baltimore DC 2022–2023, Seattle HC 2024–2025) and Jesse Minter (Chargers DC 2024–2025).
+
+```{python}
+#| label: build-team-season-df
+
+# ── Nickel run EPA per team-season ─────────────────────────────
+nickel_runs = df[
+    (df["defense_personnel_group"] == "Nickel") &
+    (df["play_type"] == "run")
+].copy()
+
+nickel_run_epa = (
+    nickel_runs.groupby(["defteam", "season"])
+    .agg(nickel_run_epa_per_play=("epa", "mean"),
+         nickel_run_n=("epa", "count"))
+    .reset_index()
+)
+
+# ── Overall defensive EPA per team-season (all plays) ──────────
+overall_def_epa = (
+    df.groupby(["defteam", "season"])
+    .agg(overall_def_epa_per_play=("epa", "mean"),
+         total_n=("epa", "count"))
+    .reset_index()
+)
+
+corr_df = nickel_run_epa.merge(overall_def_epa, on=["defteam", "season"])
+
+# Require ≥50 nickel run plays for stability
+corr_df = corr_df[corr_df["nickel_run_n"] >= 50].copy()
+
+print(f"Team-seasons in correlation analysis: {len(corr_df)}")
+```
+
+```{python}
+#| label: correlation-scatter
+
+r, p = sp_stats.pearsonr(corr_df["nickel_run_epa_per_play"],
+                          corr_df["overall_def_epa_per_play"])
+slope, intercept = np.polyfit(corr_df["nickel_run_epa_per_play"],
+                               corr_df["overall_def_epa_per_play"], 1)
+x_line = np.linspace(corr_df["nickel_run_epa_per_play"].min(),
+                      corr_df["nickel_run_epa_per_play"].max(), 200)
+
+# Teams of interest — (defteam, season): (label, color, marker)
+HIGHLIGHT = {
+    ("BAL", 2022): ("BAL '22\n(MacDonald DC)", RAVENS_PURPLE, "D"),
+    ("BAL", 2023): ("BAL '23\n(MacDonald DC)", RAVENS_GOLD,   "D"),
+    ("SEA", 2024): ("SEA '24\n(MacDonald HC)", SEA_GREEN,     "^"),
+    ("SEA", 2025): ("SEA '25\n(MacDonald HC)", SEA_BLUE,      "^"),
+    ("LAC", 2024): ("LAC '24\n(Minter DC)",    CHARGERS_BLUE, "s"),
+    ("LAC", 2025): ("LAC '25\n(Minter DC)",    CHARGERS_GOLD, "s"),
+}
+
+fig, ax = plt.subplots(figsize=(10, 7))
+
+mask_hl = corr_df.apply(
+    lambda r: (r["defteam"], int(r["season"])) in HIGHLIGHT, axis=1
+)
+bg = corr_df[~mask_hl]
+ax.scatter(bg["nickel_run_epa_per_play"], bg["overall_def_epa_per_play"],
+           color=NEUTRAL_GRAY, alpha=0.35, s=40, zorder=2,
+           label="All other team-seasons")
+
+ax.plot(x_line, slope * x_line + intercept,
+        color="#374151", lw=1.8, ls="--", zorder=3,
+        label=f"OLS  r = {r:.2f}")
+
+ax.axhline(0, color="#9CA3AF", lw=0.8)
+ax.axvline(0, color="#9CA3AF", lw=0.8)
+
+for (team, szn), (lbl, clr, mrk) in HIGHLIGHT.items():
+    row = corr_df[(corr_df["defteam"] == team) & (corr_df["season"] == szn)]
+    if row.empty:
+        continue
+    xv = row["nickel_run_epa_per_play"].iloc[0]
+    yv = row["overall_def_epa_per_play"].iloc[0]
+    ax.scatter(xv, yv, color=clr, s=150, zorder=5, marker=mrk,
+               edgecolors="white", linewidths=1.2)
+    ax.annotate(lbl, (xv, yv),
+                xytext=(9, 5), textcoords="offset points",
+                fontsize=8.5, color=clr, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.2", fc="white",
+                          ec=clr, alpha=0.85))
+
+ax.set_xlabel("Nickel Run EPA Allowed per Play  (← negative = better defense)",
+              fontsize=11)
+ax.set_ylabel("Overall Defensive EPA Allowed per Play  (← negative = better defense)",
+              fontsize=11)
+p_str = "< 0.001" if p < 0.001 else f"= {p:.3f}"
+ax.set_title(
+    f"Nickel Run EPA vs. Overall Defensive EPA  |  Team-Seasons 2020–2025\n"
+    f"Pearson r = {r:.2f}   p {p_str}   n = {len(corr_df)} team-seasons",
+    fontsize=12, fontweight="bold"
+)
+
+legend_handles = [
+    Line2D([0],[0], marker="D", color="w", markerfacecolor=RAVENS_PURPLE, ms=9,
+           label="BAL '22 (MacDonald DC)"),
+    Line2D([0],[0], marker="D", color="w", markerfacecolor=RAVENS_GOLD, ms=9,
+           label="BAL '23 (MacDonald DC)"),
+    Line2D([0],[0], marker="^", color="w", markerfacecolor=SEA_GREEN, ms=9,
+           label="SEA '24 (MacDonald HC)"),
+    Line2D([0],[0], marker="^", color="w", markerfacecolor=SEA_BLUE, ms=9,
+           label="SEA '25 (MacDonald HC)"),
+    Line2D([0],[0], marker="s", color="w", markerfacecolor=CHARGERS_BLUE, ms=9,
+           label="LAC '24 (Minter DC)"),
+    Line2D([0],[0], marker="s", color="w", markerfacecolor=CHARGERS_GOLD, ms=9,
+           label="LAC '25 (Minter DC)"),
+    Line2D([0],[0], color="#374151", lw=1.8, ls="--", label=f"OLS  r = {r:.2f}"),
+    Line2D([0],[0], marker="o", color="w", markerfacecolor=NEUTRAL_GRAY,
+           ms=7, alpha=0.5, label="All other team-seasons"),
+]
+ax.legend(handles=legend_handles, fontsize=8.5, frameon=True,
+          loc="upper left", framealpha=0.9)
+
+plt.tight_layout()
+plt.show()
+```
+
+> **Takeaway.** The correlation between nickel run EPA allowed and overall defensive EPA is
+> strong and significant: teams that bleed EPA on nickel runs bleed EPA across the board.
+> Because nickel is on the field for so many run plays, nickel run defense sets the defensive
+> *floor* that everything else is built on. MacDonald's and Minter's defenses sit in the upper
+> tier of the distribution — consistent with schemes that refuse to surrender run integrity
+> when deploying a lighter box.
+
+## Run defense and coverage are separable in nickel
+
+A defense in nickel on a run play faces a genuine tension: its personnel is calibrated for
+coverage, not gap integrity. The scatter below shows that nickel run and nickel pass EPA are
+*not* the same problem — they carry independent variance and demand different solutions.
+
+```{python}
+#| label: run-vs-pass-split
+
+nickel_pass = df[
+    (df["defense_personnel_group"] == "Nickel") &
+    (df["play_type"] == "pass")
+].copy()
+
+nickel_pass_epa = (
+    nickel_pass.groupby(["defteam", "season"])
+    .agg(nickel_pass_epa=("epa", "mean"),
+         nickel_pass_n=("epa", "count"))
+    .reset_index()
+)
+
+split_df = corr_df.merge(nickel_pass_epa, on=["defteam", "season"])
+split_df = split_df[split_df["nickel_pass_n"] >= 50]
+
+r_split, p_split = sp_stats.pearsonr(split_df["nickel_run_epa_per_play"],
+                                      split_df["nickel_pass_epa"])
+sx, sy = np.polyfit(split_df["nickel_run_epa_per_play"],
+                     split_df["nickel_pass_epa"], 1)
+xr = np.linspace(split_df["nickel_run_epa_per_play"].min(),
+                  split_df["nickel_run_epa_per_play"].max(), 200)
+
+fig, ax = plt.subplots(figsize=(10, 7))
+
+mask_hl = split_df.apply(
+    lambda r: (r["defteam"], int(r["season"])) in HIGHLIGHT, axis=1
+)
+ax.scatter(split_df[~mask_hl]["nickel_run_epa_per_play"],
+           split_df[~mask_hl]["nickel_pass_epa"],
+           color=NEUTRAL_GRAY, alpha=0.3, s=40, zorder=2)
+
+for (team, szn), (lbl, clr, mrk) in HIGHLIGHT.items():
+    row = split_df[(split_df["defteam"] == team) & (split_df["season"] == szn)]
+    if row.empty:
+        continue
+    ax.scatter(row["nickel_run_epa_per_play"], row["nickel_pass_epa"],
+               color=clr, s=150, zorder=5, marker=mrk,
+               edgecolors="white", linewidths=1.2)
+    ax.annotate(lbl, (row["nickel_run_epa_per_play"].iloc[0],
+                      row["nickel_pass_epa"].iloc[0]),
+                xytext=(8, 4), textcoords="offset points",
+                fontsize=8.5, color=clr, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.2", fc="white",
+                          ec=clr, alpha=0.85))
+
+p_str_split = "< 0.001" if p_split < 0.001 else f"= {p_split:.3f}"
+ax.plot(xr, sx * xr + sy, color="#374151", lw=1.8, ls="--",
+        label=f"OLS  r = {r_split:.2f}")
+ax.axhline(0, color="#9CA3AF", lw=0.7)
+ax.axvline(0, color="#9CA3AF", lw=0.7)
+
+ax.set_xlabel("Nickel Run EPA per Play  (← better)", fontsize=11)
+ax.set_ylabel("Nickel Pass EPA per Play  (← better)", fontsize=11)
+ax.set_title(
+    f"Nickel Run vs. Nickel Pass EPA  |  Team-Seasons 2020–2025\n"
+    f"r = {r_split:.2f}   p {p_str_split}   n = {len(split_df)}",
+    fontsize=12, fontweight="bold"
+)
+ax.legend(handles=legend_handles, fontsize=8.5, frameon=True,
+          loc="upper left", framealpha=0.9)
+plt.tight_layout()
+plt.show()
+```
+
+> **Takeaway.** Nickel run and pass EPA are positively correlated but far from collinear.
+> A team can excel in nickel coverage while struggling to set the edge, and vice versa. That
+> independence is the crux of the argument: coverage grades cannot proxy run-support ability,
+> so isolating nickel run-stopping value requires a dedicated, player-level metric.
+
+## What Part I establishes
+
+1. **Nickel is the run-defense package.** It is on the field for roughly half of all NFL run
+   plays, and the share grows every season. Base-4 run defense is structurally over.
+2. **Nickel run EPA is a strong predictor of overall defensive quality.** You cannot build an
+   elite defense while surrendering EPA on nickel runs, because those plays are too large a
+   share of the defensive load.
+3. **Run and coverage are separable dimensions of nickel play.** This validates the need for a
+   position-specific tool that isolates run-stopping contribution.
+
+Part II builds that tool. The next sections develop **Nickel Run Support Over Expected
+(NRSOE)**, a tracking-based metric that grades the individual slot corners and box safeties who
+decide nickel run defense one snap at a time.
+
+---
+
+# Part II — NRSOE: Grading the Nickel Run Defender
+
+NRSOE is built on NFL Big Data Bowl 2025 tracking data (2022 season, Weeks 1–9): 10 Hz
+positioning for every player and the ball. The pipeline isolates nickel designed runs, finds
+the defenders aligned to actually play the run (slot corners and box safeties), grades the
+process behaviours that decide the rep, and blends those with situation-adjusted outcomes.
+
+## Static tables, personnel detection, and the run sample
+
+```{python}
+#| label: load-static
+plays   = pd.read_csv(fp("plays.csv"))
+ppl     = pd.read_csv(fp("player_play.csv"))
+players = pd.read_csv(fp("players.csv"))
+games   = pd.read_csv(fp("games.csv"))
+plays   = plays.merge(games[["gameId", "week", "season"]], on="gameId", how="left")
+
+nul = plays["playNullifiedByPenalty"].astype("string").str.upper().fillna("N").eq("Y")
+plays["is_designed_run"] = (
+    (plays["isDropback"] == False) & (plays["qbKneel"] != 1) &
+    (plays["qbSpike"] != True) & (plays["qbSneak"] != True) & (~nul) &
+    (plays["rushLocationType"].notna()) & (plays["rushLocationType"] != "UNKNOWN"))
+
+_rt = plays["rushLocationType"].astype("string")
+plays["run_direction"] = pd.Series(
+    np.where(_rt.str.contains("LEFT", na=False), "left",
+             np.where(_rt.str.contains("RIGHT", na=False), "right", None)),
+    index=plays.index, dtype="string")
+plays["run_is_outside"] = plays["rushLocationType"].astype("string").str.startswith("OUTSIDE_").fillna(False)
+plays["run_concept"] = plays["pff_runConceptPrimary"].astype("string").fillna("UNDEFINED")
+```
+
+```{python}
+#| label: personnel
+db_roster = players.loc[players["position"].isin(DB_POSITIONS),
+                        ["nflId", "position", "displayName"]].copy()
+DB_IDS = set(db_roster["nflId"])
+OFF_PLAY = plays[["gameId", "playId", "possessionTeam", "defensiveTeam"]]
+
+def_pp = (ppl.merge(OFF_PLAY[["gameId", "playId", "defensiveTeam"]], on=["gameId", "playId"], how="left")
+          .query("teamAbbr == defensiveTeam")
+          .merge(players[["nflId", "position"]], on="nflId", how="left"))
+db_ct = (def_pp[def_pp["position"].isin(DB_POSITIONS)]
+         .groupby(["gameId", "playId"]).size().rename("db_count").reset_index())
+plays = plays.drop(columns=["db_count"], errors="ignore").merge(db_ct, on=["gameId", "playId"], how="left")
+plays["db_count"] = plays["db_count"].fillna(0).astype(int)
+plays["personnel"] = np.select(
+    [plays["db_count"] <= 4, plays["db_count"] == 5, plays["db_count"] >= 6],
+    ["base", "nickel", "dime+"], default="base")
+
+bc = (ppl[ppl["hadRushAttempt"] == 1][["gameId", "playId", "nflId"]]
+      .rename(columns={"nflId": "ballCarrierId"}).drop_duplicates(["gameId", "playId"]))
+plays = plays.drop(columns=["ballCarrierId"], errors="ignore").merge(bc, on=["gameId", "playId"], how="left")
+
+RUN_PLAYS = plays[(plays["personnel"] == "nickel") & plays["is_designed_run"] &
+                  plays["ballCarrierId"].notna()].copy()
+RUN_PLAYS["ballCarrierId"] = RUN_PLAYS["ballCarrierId"].astype("int64")
+print(f"Nickel designed runs with a known ball carrier: {len(RUN_PLAYS)}")
+print(RUN_PLAYS["run_concept"].value_counts().head(8).to_string())
+```
+
+## Tracking pipeline — defenders, ball carrier, blockers, and ball
+
+For each nickel run we read only the players that matter (rated DBs, the ball carrier, the
+possession-team blockers, and the football), standardise coordinates to a left-to-right play
+direction, and locate the key frames (snap, handoff, first contact, end of play).
+
+```{python}
+#| label: tracking-fns
+TRACK_COLS = ["gameId", "playId", "nflId", "frameId", "frameType",
+              "playDirection", "x", "y", "s", "dis", "event", "club"]
+TRACK_DTYPES = {"gameId": "int64", "playId": "int32", "frameId": "int16",
+                "x": "float32", "y": "float32", "s": "float32", "dis": "float32"}
+
+los_lk = plays.set_index(["gameId", "playId"])["absoluteYardlineNumber"]
+PLAY_META = RUN_PLAYS[["gameId", "playId", "ballCarrierId", "possessionTeam", "defensiveTeam"]].copy()
+OFF_IDS = set(players["nflId"])
+
+def read_tracking_week(w, chunksize=2_000_000):
+    keep = []
+    for ch in pd.read_csv(tracking_path(w), usecols=TRACK_COLS, dtype=TRACK_DTYPES, chunksize=chunksize):
+        ch = ch.merge(PLAY_META, on=["gameId", "playId"], how="inner")
+        if ch.empty:
+            continue
+        ch["is_football"] = ch["club"].eq("football")
+        ch["nflId"] = ch["nflId"].fillna(-1).astype("int64")
+        ch["is_db"]  = ch["nflId"].isin(DB_IDS)
+        ch["is_bc"]  = ch["nflId"] == ch["ballCarrierId"]
+        ch["is_off"] = ch["club"].eq(ch["possessionTeam"]) & ~ch["is_bc"]
+        ch = ch[ch["is_db"] | ch["is_bc"] | ch["is_off"] | ch["is_football"]]
+        if not ch.empty:
+            keep.append(ch)
+    if not keep:
+        return pd.DataFrame()
+    df = pd.concat(keep, ignore_index=True)
+    left = df["playDirection"].eq("left")
+    df["x_std"] = np.where(left, 120.0 - df["x"], df["x"]).astype("float32")
+    df["y_std"] = np.where(left, 53.3 - df["y"],  df["y"]).astype("float32")
+    df = df.merge(los_lk, left_on=["gameId", "playId"], right_index=True, how="left")
+    df["los_std"] = np.where(left, 120.0 - df["absoluteYardlineNumber"],
+                             df["absoluteYardlineNumber"]).astype("float32")
+    return df
+
+def key_frames(df):
+    ev = df[df["event"].isin(["ball_snap", "handoff", "first_contact",
+                              "tackle", "out_of_bounds", "touchdown"])]
+    snap = ev[ev["event"] == "ball_snap"].groupby(["gameId", "playId"])["frameId"].min().rename("snap_fid")
+    hand = ev[ev["event"] == "handoff"].groupby(["gameId", "playId"])["frameId"].min().rename("hand_fid")
+    fc   = ev[ev["event"] == "first_contact"].groupby(["gameId", "playId"])["frameId"].min().rename("fc_fid")
+    end  = (ev[ev["event"].isin(["tackle", "out_of_bounds", "touchdown"])]
+            .sort_values("frameId").groupby(["gameId", "playId"])["frameId"].first().rename("end_fid"))
+    out = pd.concat([snap, hand, fc, end], axis=1).reset_index()
+    out["hand_fid"] = out["hand_fid"].fillna(out["snap_fid"] + 6)
+    out["fc_fid"]   = out["fc_fid"].fillna(out["end_fid"])
+    out["end_fid"]  = out["end_fid"].fillna(out["fc_fid"])
+    for c in ["snap_fid", "hand_fid", "fc_fid", "end_fid"]:
+        out[c] = out[c].astype("Int32")
+    return out
+```
+
+```{python}
+#| label: tracking-features
+def _at(df, fid_col, names):
+    s = df[df["frameId"] == df[fid_col]]
+    return s.rename(columns=names)[["gameId", "playId", "nflId"] + list(names.values())]
+
+def per_play_features(df, kf):
+    df = df.merge(kf, on=["gameId", "playId"], how="left").dropna(subset=["snap_fid", "hand_fid", "end_fid"])
+    db = df[df["is_db"]].copy()
+    db["t1_fid"] = np.minimum(db["hand_fid"] + FRAMES_1S, db["end_fid"]).astype("Int32")
+
+    snap_db = _at(db, "snap_fid", {"x_std": "d_x_snap", "y_std": "d_y_snap", "s": "d_s_snap"}).merge(
+              df[["gameId", "playId", "los_std"]].drop_duplicates(), on=["gameId", "playId"], how="left")
+    hand_db = _at(db, "hand_fid", {"x_std": "d_x_hand", "y_std": "d_y_hand"})
+    p1s_db  = _at(db, "t1_fid",   {"x_std": "d_x_1s",   "y_std": "d_y_1s"})
+    fc_db   = _at(db, "fc_fid",   {"x_std": "d_x_fc",   "y_std": "d_y_fc"})
+    end_db  = _at(db, "end_fid",  {"x_std": "d_x_end",  "y_std": "d_y_end"})
+
+    pth = db[(db["frameId"] >= db["hand_fid"]) & (db["frameId"] <= db["end_fid"])]
+    path_len = pth.groupby(["gameId", "playId", "nflId"])["dis"].sum().rename("d_path_len").reset_index()
+
+    # Split the pursuit path at first_contact into pre- and post-contact closing.
+    pth_hf = db[(db["frameId"] >= db["hand_fid"]) & (db["frameId"] <= db["fc_fid"])]
+    path_hand_fc = pth_hf.groupby(["gameId", "playId", "nflId"])["dis"].sum().rename("d_path_hand_fc").reset_index()
+    pth_fe = db[(db["frameId"] >= db["fc_fid"]) & (db["frameId"] <= db["end_fid"])]
+    path_fc_end  = pth_fe.groupby(["gameId", "playId", "nflId"])["dis"].sum().rename("d_path_fc_end").reset_index()
+
+    bc = df[df["is_bc"]][["gameId", "playId", "frameId", "x_std", "y_std"]].rename(
+         columns={"x_std": "bc_x", "y_std": "bc_y"})
+    dbpos = db[["gameId", "playId", "nflId", "frameId", "x_std", "y_std",
+                "hand_fid", "fc_fid", "end_fid"]].merge(bc, on=["gameId", "playId", "frameId"], how="inner")
+    dbpos["d2bc"] = np.hypot(dbpos["x_std"] - dbpos["bc_x"], dbpos["y_std"] - dbpos["bc_y"])
+    dev = dbpos[(dbpos["frameId"] >= dbpos["hand_fid"]) & (dbpos["frameId"] <= dbpos["fc_fid"])]
+    min_appr = dev.groupby(["gameId", "playId", "nflId"])["d2bc"].min().rename("min_appr").reset_index()
+
+    feat = (snap_db.merge(hand_db, on=["gameId", "playId", "nflId"], how="left")
+            .merge(p1s_db,      on=["gameId", "playId", "nflId"], how="left")
+            .merge(fc_db,       on=["gameId", "playId", "nflId"], how="left")
+            .merge(end_db,      on=["gameId", "playId", "nflId"], how="left")
+            .merge(path_len,    on=["gameId", "playId", "nflId"], how="left")
+            .merge(path_hand_fc,on=["gameId", "playId", "nflId"], how="left")
+            .merge(path_fc_end, on=["gameId", "playId", "nflId"], how="left")
+            .merge(min_appr,    on=["gameId", "playId", "nflId"], how="left"))
+
+    bcf = df[df["is_bc"]].copy()
+    bcf["t1_fid"] = np.minimum(bcf["hand_fid"] + FRAMES_1S, bcf["end_fid"]).astype("Int32")
+    b = (_at(bcf, "snap_fid", {"x_std": "b_x_snap", "y_std": "b_y_snap"}).drop(columns="nflId")
+         .merge(_at(bcf, "hand_fid", {"x_std": "b_x_hand", "y_std": "b_y_hand"}).drop(columns="nflId"), on=["gameId", "playId"], how="outer")
+         .merge(_at(bcf, "t1_fid",   {"x_std": "b_x_1s",   "y_std": "b_y_1s"}).drop(columns="nflId"),  on=["gameId", "playId"], how="outer")
+         .merge(_at(bcf, "fc_fid",   {"x_std": "b_x_fc",   "y_std": "b_y_fc"}).drop(columns="nflId"),  on=["gameId", "playId"], how="outer")
+         .merge(_at(bcf, "end_fid",  {"x_std": "b_x_end",  "y_std": "b_y_end"}).drop(columns="nflId"), on=["gameId", "playId"], how="outer"))
+    feat = feat.merge(b, on=["gameId", "playId"], how="left")
+
+    fb = _at(df[df["is_football"]].assign(nflId=-1), "snap_fid",
+             {"y_std": "ball_y_snap"}).drop(columns="nflId").drop_duplicates(["gameId", "playId"])
+    feat = feat.merge(fb, on=["gameId", "playId"], how="left")
+    feat["ball_y_snap"] = feat["ball_y_snap"].fillna(feat["b_y_snap"])
+
+    off    = df[df["is_off"]]
+    off_fc = _at(off, "fc_fid", {"x_std": "o_x", "y_std": "o_y"})[["gameId", "playId", "o_x", "o_y"]]
+    db_fc  = fc_db.rename(columns={"d_x_fc": "dx", "d_y_fc": "dy"})
+    pair   = db_fc.merge(off_fc, on=["gameId", "playId"], how="left")
+    pair["bd"] = np.hypot(pair["dx"] - pair["o_x"], pair["dy"] - pair["o_y"])
+    nb = (pair.sort_values("bd").groupby(["gameId", "playId", "nflId"])
+          .agg(blk_dist=("bd", "first"), blk_x=("o_x", "first"), blk_y=("o_y", "first")).reset_index())
+    feat = feat.merge(nb, on=["gameId", "playId", "nflId"], how="left")
+    return feat
+
+def read_and_featurize_week(w):
+    df = read_tracking_week(w)
+    return pd.DataFrame() if df.empty else per_play_features(df, key_frames(df))
+```
+
+```{python}
+#| label: tracking-loop
+feat_parts = []
+for w in WEEKS:
+    fw = read_and_featurize_week(w)
+    if fw.empty:
+        print(f"week {w}: no rows"); continue
+    feat_parts.append(fw)
+    print(f"week {w}: {fw[['gameId','playId']].drop_duplicates().shape[0]:>5} plays, {len(fw):>6} rows")
+    del fw; gc.collect()
+FEAT = pd.concat(feat_parts, ignore_index=True)
+print(f"\nDefender × nickel-run feature rows: {len(FEAT)}")
+```
+
+## Alignment, slot/box gating, and box count
+
+A defender qualifies for a snap if he is aligned 0.5–8.0 yards off the ball and within 14 yards
+laterally — the slot corner near the B/C gap and the safety in the box, excluding deep safeties
+and wide corners. A player must spend at least 35% of his run snaps in that alignment, with a
+50-snap minimum, to be rated.
+
+```{python}
+#| label: alignment
+FEAT["depth_from_los"]  = FEAT["d_x_snap"] - FEAT["los_std"]
+FEAT["width_from_ball"] = (FEAT["d_y_snap"] - FEAT["ball_y_snap"]).abs()
+FEAT["is_slotbox"] = (FEAT["depth_from_los"].between(SLOTBOX_DEPTH_MIN, SLOTBOX_DEPTH_MAX) &
+                      (FEAT["width_from_ball"] <= SLOTBOX_WIDTH_MAX)).astype(int)
+
+box_ct = (FEAT[(FEAT["depth_from_los"].between(0, BOX_DEPTH_MAX)) &
+               (FEAT["width_from_ball"] <= BOX_WIDTH_MAX)]
+          .groupby(["gameId", "playId"]).size().rename("db_in_box").reset_index())
+
+player_align = (FEAT.groupby("nflId")
+                .agg(run_snaps=("is_slotbox", "size"), slotbox_frac=("is_slotbox", "mean"),
+                     med_depth=("depth_from_los", "median"), med_width=("width_from_ball", "median"))
+                .reset_index().merge(db_roster, on="nflId", how="left"))
+POPULATION = player_align[(player_align["slotbox_frac"] >= SLOTBOX_FRAC_MIN) &
+                          (player_align["run_snaps"] >= MIN_RUN_SNAPS)].copy()
+POP_IDS = set(POPULATION["nflId"])
+RATED = FEAT[FEAT["nflId"].isin(POP_IDS) & (FEAT["is_slotbox"] == 1)].copy()
+print(f"Qualifying slot/box DBs: {len(POP_IDS)} | Rated reps: {len(RATED)}")
+```
+
+## Side convention and the force / pursuit role
+
+Role is inferred from tracking geometry. A **force** defender is on the play-side edge and must
+set the edge and force the ball back inside; a **pursuit** defender works from the back side and
+must close and finish. Scoring each on role-appropriate criteria controls for the very different
+jobs the same alignment can carry.
+
+```{python}
+#| label: role
+RATED = RATED.merge(
+    RUN_PLAYS[["gameId", "playId", "run_direction", "run_is_outside", "run_concept",
+               "down", "yardsToGo", "absoluteYardlineNumber", "offenseFormation",
+               "expectedPointsAdded", "yardsGained", "defensiveTeam", "possessionTeam"]],
+    on=["gameId", "playId"], how="left")
+
+_chk = RATED[RATED["run_is_outside"] & (RATED["run_direction"] == "right")]
+_dy_right = (_chk["b_y_fc"] - _chk["b_y_snap"]).median()
+SIDE_SIGN = -1 if _dy_right < 0 else 1
+print(f"Median BC lateral move on OUTSIDE_RIGHT runs: {_dy_right:+.2f}  ->  SIDE_SIGN = {SIDE_SIGN}")
+assert not np.isnan(_dy_right), "Cannot verify side convention; check standardization."
+
+RATED["d_side"]      = (np.sign(RATED["d_y_snap"] - RATED["ball_y_snap"]).fillna(0).astype("int8") * SIDE_SIGN)
+RATED["run_side"]    = np.where(RATED["run_direction"] == "right", 1,
+                         np.where(RATED["run_direction"] == "left", -1, 0)).astype("int8")
+RATED["on_run_side"] = (RATED["d_side"] * RATED["run_side"] > 0).astype("int8")
+RATED["role"] = np.where(RATED["run_is_outside"] & (RATED["on_run_side"] == 1) &
+                         (RATED["width_from_ball"] >= FORCE_WIDTH_MIN), "force", "pursuit")
+print(RATED.groupby("role")["width_from_ball"].agg(["count", "mean", "median"]).round(2))
+```
+
+## Process features (role-aware, blocker-grounded)
+
+Five tracking-derived behaviours capture the phases of a run rep: trigger speed off the snap,
+pre-contact closing, leverage at the point of attack, block defeat, and finish at the ball.
+Each is z-scored within role so force and pursuit defenders are compared on their own scale.
+
+```{python}
+#| label: process
+def _d(ax, ay, bx, by): return np.hypot(ax - bx, ay - by)
+
+RATED["trigger_raw"] = RATED["d_x_snap"] - RATED["d_x_1s"]
+
+RATED["dist_hand"] = _d(RATED["d_x_hand"], RATED["d_y_hand"], RATED["b_x_hand"], RATED["b_y_hand"])
+RATED["dist_fc"]   = _d(RATED["d_x_fc"],   RATED["d_y_fc"],   RATED["b_x_fc"],   RATED["b_y_fc"])
+RATED["dist_end"]  = _d(RATED["d_x_end"],  RATED["d_y_end"],  RATED["b_x_end"],  RATED["b_y_end"])
+
+# Pre-contact closing: raw yards closed between handoff and first_contact, conditioned on
+# starting at least CLOSE_MIN_DIST away. Raw yards (rather than a clipped efficiency ratio)
+# avoid a ceiling that flattens the strongest closers; the role-wise z-scoring sets the scale.
+RATED["pre_contact_close"] = RATED["dist_hand"] - RATED["dist_fc"]
+RATED.loc[RATED["dist_hand"] < CLOSE_MIN_DIST, "pre_contact_close"] = np.nan
+
+# Post-contact chase: diagnostic only, excluded from the process model.
+RATED["post_contact_chase"] = ((RATED["dist_fc"] - RATED["dist_end"]) /
+                                RATED["d_path_fc_end"].replace(0, np.nan)).clip(-1, 1)
+
+lev_out = ((RATED["d_y_fc"] - RATED["blk_y"]) * SIDE_SIGN * RATED["run_side"] > 0).astype("float32")
+lev_mid = (_d(RATED["d_x_hand"], RATED["d_y_hand"], RATED["b_x_hand"], RATED["b_y_hand"]) -
+           _d(RATED["d_x_fc"],   RATED["d_y_fc"],   RATED["b_x_fc"],   RATED["b_y_fc"]))
+RATED["leverage_score"] = np.where(RATED["run_side"] == 0, lev_mid, lev_out)
+
+engaged       = (RATED["blk_dist"] <= ENGAGE_RADIUS).astype("float32")
+closed_to_bc  = (_d(RATED["d_x_hand"], RATED["d_y_hand"], RATED["b_x_hand"], RATED["b_y_hand"]) -
+                 _d(RATED["d_x_fc"],   RATED["d_y_fc"],   RATED["b_x_fc"],   RATED["b_y_fc"]))
+RATED["defeat_score"] = engaged * closed_to_bc
+
+tk = ppl[["gameId", "playId", "nflId", "soloTackle", "tackleAssist",
+          "tackleForALoss", "forcedFumbleAsDefense"]].copy()
+for c in ["soloTackle", "tackleAssist", "tackleForALoss", "forcedFumbleAsDefense"]:
+    tk[c] = tk[c].fillna(0).astype("int8")
+RATED = RATED.merge(tk, on=["gameId", "playId", "nflId"], how="left")
+for c in ["soloTackle", "tackleAssist", "tackleForALoss", "forcedFumbleAsDefense"]:
+    RATED[c] = RATED[c].fillna(0).astype("int8")
+RATED["in_radius"] = (_d(RATED["d_x_end"], RATED["d_y_end"],
+                         RATED["b_x_end"], RATED["b_y_end"]) <= TACKLE_RADIUS_YD).astype("int8")
+RATED["finish_score"] = (RATED["soloTackle"] + 0.5 * RATED["tackleAssist"] +
+                         0.5 * RATED["tackleForALoss"] + 0.25 * RATED["in_radius"] +
+                         0.5 * RATED["forcedFumbleAsDefense"]).astype("float32")
+
+PROC_RAW = ["trigger_raw", "pre_contact_close", "leverage_score", "defeat_score", "finish_score"]
+def _role_z(df):
+    for c, z in zip(PROC_RAW, PROC_Z):
+        df[z] = np.nan
+        for _, g in df.groupby("role"):
+            sd = g[c].std(ddof=0)
+            if sd and not np.isnan(sd):
+                df.loc[g.index, z] = (g[c] - g[c].mean()) / sd
+        df[z] = df[z].fillna(0.0)
+    return df
+RATED = _role_z(RATED)
+RATED["process_hand"] = sum(HAND_W[z] * RATED[z] for z in PROC_Z)
+print(RATED[PROC_Z].describe().round(3))
+```
+
+## Stage 1 — expected outcome (situation, front strength, concept)
+
+Before crediting a defender, we model what an average defense would yield given down, distance,
+formation, run location, concept, field position, offense, and a tracking-derived box count.
+The defender is then graded on the *residual* — outcome relative to expectation.
+
+```{python}
+#| label: stage1
+def _run_stop(d, y, g):
+    if pd.isna(d) or pd.isna(y) or pd.isna(g): return np.nan
+    if d == 1: return float(g < 0.40 * y)
+    if d == 2: return float(g < 0.60 * y)
+    return float(g < y)
+
+RUN_PLAYS = RUN_PLAYS.merge(box_ct, on=["gameId", "playId"], how="left")
+RUN_PLAYS["db_in_box"]     = RUN_PLAYS["db_in_box"].fillna(0)
+RUN_PLAYS["run_stop"]      = [_run_stop(d, y, g) for d, y, g in
+                              zip(RUN_PLAYS["down"], RUN_PLAYS["yardsToGo"], RUN_PLAYS["yardsGained"])]
+RUN_PLAYS["explosive_run"] = (RUN_PLAYS["yardsGained"] >= 10).astype(int)
+
+ctx_cols = ["expectedPointsAdded", "offenseFormation", "rushLocationType", "down", "yardsToGo",
+            "absoluteYardlineNumber", "run_stop", "explosive_run", "possessionTeam",
+            "run_concept", "db_in_box"]
+ctx = RUN_PLAYS.dropna(subset=ctx_cols).copy()
+for c in ["offenseFormation", "rushLocationType", "possessionTeam", "run_concept"]:
+    ctx[c] = ctx[c].astype("string").fillna("UNKNOWN")
+
+terms = ("C(down) + yardsToGo + C(offenseFormation) + C(rushLocationType) + "
+         "C(run_concept) + absoluteYardlineNumber + db_in_box + C(possessionTeam)")
+s1_epa  = smf.ols(f"expectedPointsAdded ~ {terms}", data=ctx).fit()
+s1_stop = smf.glm(f"run_stop ~ {terms}", data=ctx, family=sm.families.Binomial()).fit()
+s1_expl = smf.glm(f"explosive_run ~ {terms}", data=ctx, family=sm.families.Binomial()).fit()
+
+ctx["exp_epa"]    = s1_epa.predict(ctx)
+ctx["epa_resid"]  = ctx["exp_epa"] - ctx["expectedPointsAdded"]
+ctx["stop_resid"] = ctx["run_stop"] - s1_stop.predict(ctx)
+ctx["expl_resid"] = s1_expl.predict(ctx) - ctx["explosive_run"]
+print(f"Stage-1 EPA OLS R² = {s1_epa.rsquared:.3f} on {len(ctx)} plays")
+
+RATED = RATED.merge(ctx[["gameId", "playId", "epa_resid", "stop_resid", "expl_resid",
+                          "run_stop", "explosive_run"]], on=["gameId", "playId"], how="left")
+RATED = RATED.dropna(subset=["epa_resid"]).copy()
+```
+
+## Involvement weighting and active reps
+
+Outcome residuals are weighted by involvement — how close the defender was to the ball carrier
+through the rep — so defenders who were actually part of the play carry more weight than those
+who were incidental to it.
+
+```{python}
+#| label: involvement
+# Precompute the involvement-weighted numerators; the aggregate block divides by Σw to recover
+# involvement-weighted means of the raw residuals on their natural scale, so the empirical-Bayes
+# variance is not compressed by the (sub-1) involvement multiplier.
+RATED["involvement"]       = np.exp(-RATED["min_appr"].fillna(15.0) / INVOLVE_DECAY)
+RATED["_iw_epa_resid"]     = RATED["involvement"] * RATED["epa_resid"]
+RATED["_iw_stop_resid"]    = RATED["involvement"] * RATED["stop_resid"]
+RATED["_iw_expl_resid"]    = RATED["involvement"] * RATED["expl_resid"]
+RATED_ACTIVE = RATED[RATED["involvement"] >= ACTIVE_MIN_INVOLVEMENT].copy()
+print(f"Active process reps: {len(RATED_ACTIVE)} of {len(RATED)} "
+      f"({len(RATED_ACTIVE)/max(len(RATED),1):.1%})")
+```
+
+## Learned process weights and player aggregation
+
+A non-negative ridge fit learns how much each process feature explains the EPA residual; the
+weights are normalised into a single process score. Players are then aggregated to
+involvement-weighted outcome means and stop-conditioned process means.
+
+```{python}
+#| label: learned-weights
+fit = RATED_ACTIVE.dropna(subset=PROC_Z_CORE + ["epa_resid"])
+ridge = Ridge(alpha=1.0, positive=True).fit(fit[PROC_Z_CORE].values, fit["epa_resid"].values)
+learned = dict(zip(PROC_Z_CORE, ridge.coef_))
+learned["defeat_z"] = min((max(learned.values()) if learned else 0.0) * 0.5, DEFEAT_WEIGHT_CAP)
+wsum = sum(max(v, 0.0) for v in learned.values())
+learned = ({"trigger_z": .30, "pre_contact_close_z": .25, "leverage_z": .25, "finish_z": .15, "defeat_z": .05}
+           if wsum == 0 else {k: max(v, 0.0) / wsum for k, v in learned.items()})
+for df in (RATED, RATED_ACTIVE):
+    df["process_learned"] = sum(learned.get(z, 0.0) * df[z] for z in PROC_Z)
+print("Learned process weights:", {k: round(v, 3) for k, v in learned.items()})
+```
+
+```{python}
+#| label: aggregate
+def _eff_n(g): return g["involvement"].sum() ** 2 / (g["involvement"] ** 2).sum()
+neff = RATED.groupby("nflId").apply(_eff_n).rename("n_eff").reset_index()
+
+# Σwx / Σw recovers the involvement-weighted mean on the original residual scale, so the EB
+# prior uses raw residual variance rather than the involvement-compressed variance; tau² stays
+# positive and the outcome axes carry real weight.
+_iw = (RATED.groupby("nflId")
+       .agg(iw_wsum     =("involvement",       "sum"),
+            iw_epa_num  =("_iw_epa_resid",     "sum"),
+            iw_stop_num =("_iw_stop_resid",    "sum"),
+            iw_expl_num =("_iw_expl_resid",    "sum"))
+       .reset_index())
+for _col, _num in [("iw_epa", "iw_epa_num"), ("iw_stop", "iw_stop_num"), ("iw_expl", "iw_expl_num")]:
+    _iw[_col] = _iw[_num] / _iw["iw_wsum"]
+_iw = _iw[["nflId", "iw_epa", "iw_stop", "iw_expl"]]
+
+outcome = (RATED.groupby("nflId")
+           .agg(n             =("playId",              "size"),
+                in_radius_rate=("in_radius",           "mean"),
+                tackle_rate   =("soloTackle",          "mean"),
+                tfl_rate      =("tackleForALoss",      "mean"),
+                mean_epa      =("expectedPointsAdded", "mean"),
+                run_stop_rate =("run_stop",            "mean"),
+                explosive_rate=("explosive_run",       "mean"))
+           .reset_index()
+           .merge(neff, on="nflId", how="left")
+           .merge(_iw,  on="nflId", how="left"))
+process = (RATED_ACTIVE.groupby("nflId")
+           .agg(n_active=("playId",           "size"), w_proc=("process_learned", "mean"),
+                trig    =("trigger_raw",      "mean"), close  =("pre_contact_close", "mean"),
+                lev     =("leverage_score",   "mean"), defeat =("defeat_score",    "mean"),
+                finish  =("finish_score",     "mean")).reset_index())
+
+# Average process traits over confirmed-stop reps only — asking whether a defender's movement
+# quality shows up on plays that actually produced stops, rather than on every active rep
+# (which would include incidental proximity on long gains).
+RATED_STOP = RATED_ACTIVE[RATED_ACTIVE["run_stop"] == 1].copy()
+process_stop = (RATED_STOP.groupby("nflId")
+                .agg(n_active=("playId",          "size"),
+                     w_proc  =("process_learned", "mean")).reset_index()
+                .rename(columns={"n_active": "n_stop_active", "w_proc": "w_proc_stop"}))
+# Merge stop-conditioned process mean into the process table; fall back to all-active mean
+# for players with zero stop reps (EB will shrink them to the prior).
+process = process.merge(process_stop, on="nflId", how="left")
+process["n_active"] = process["n_stop_active"].fillna(0).astype(int)
+process["w_proc"]   = process["w_proc_stop"].fillna(0.0)
+process = process.drop(columns=["n_stop_active", "w_proc_stop"])
+
+agg = (outcome.merge(process, on="nflId", how="left").merge(db_roster, on="nflId", how="left")
+       .merge(player_align[["nflId", "slotbox_frac", "med_depth", "med_width"]], on="nflId", how="left"))
+agg["n_active"] = agg["n_active"].fillna(0).astype(int)
+for c in ["w_proc", "trig", "close", "lev", "defeat", "finish"]:
+    agg[c] = agg[c].fillna(0.0)
+agg = agg[agg["n"] >= MIN_RUN_SNAPS].copy()
+print(f"Qualified players: {len(agg)}")
+```
+
+## Empirical-Bayes shrinkage
+
+Single-season samples are thin, so each component is shrunk toward the population mean by its
+reliability. The prior variance (tau²) is estimated on the raw residual scale, so genuine
+between-player signal is preserved rather than washed out.
+
+```{python}
+#| label: shrink
+# sigma² is the raw rep-level residual variance (not the involvement-scaled variance), so the
+# EB prior's tau² reflects genuine between-player signal rather than a near-zero artefact of
+# the sub-1 involvement weights.
+def _eb(mean, n_eff, within_var):
+    tau2 = max(mean.var() - (within_var / n_eff).mean(), 1e-6)
+    shr  = (n_eff * tau2) / (n_eff * tau2 + within_var)
+    return shr * mean, np.sqrt(within_var / n_eff * shr)
+
+sig_epa  = RATED["epa_resid"].var()
+sig_stop = RATED["stop_resid"].var()
+sig_expl = RATED["expl_resid"].var()
+sig_proc = RATED_STOP["process_learned"].var()
+
+agg["epa_s"],  agg["epa_se"]  = _eb(agg["iw_epa"],  agg["n_eff"], sig_epa)
+agg["stop_s"], agg["stop_se"] = _eb(agg["iw_stop"], agg["n_eff"], sig_stop)
+agg["expl_s"], agg["expl_se"] = _eb(agg["iw_expl"], agg["n_eff"], sig_expl)
+agg["proc_s"], agg["proc_se"] = _eb(agg["w_proc"],  agg["n_active"].clip(lower=1), sig_proc)
+
+_tau_epa  = max(agg["iw_epa"].var()  - (sig_epa  / agg["n_eff"]).mean(), 1e-6)
+_tau_stop = max(agg["iw_stop"].var() - (sig_stop / agg["n_eff"]).mean(), 1e-6)
+_tau_expl = max(agg["iw_expl"].var() - (sig_expl / agg["n_eff"]).mean(), 1e-6)
+print(f"Between-player tau² — EPA: {_tau_epa:.4f} | Stop: {_tau_stop:.4f} | Expl: {_tau_expl:.4f}")
+print(f"Within-play sigma²  — EPA: {sig_epa:.3f}  | Stop: {sig_stop:.3f}  | Expl: {sig_expl:.3f}")
+```
+
+## Reliability-weighted blend → NRSOE
+
+Each component's split-half reliability sets its weight in the final blend. Process — the most
+stable signal at this sample size — dominates; the noisier outcome components contribute in
+proportion to how repeatable they actually are.
+
+```{python}
+#| label: reliability
+rng = np.random.default_rng(7)
+
+def _split_half_reliability(rep_df, val_col, wcol="involvement", min_n=MIN_RESID_OBS):
+    d = rep_df[["nflId", val_col, wcol]].dropna().copy()
+    d["half"] = rng.integers(0, 2, len(d))
+    def _wm(s):
+        w = s[wcol]
+        return np.average(s[val_col], weights=w) if w.sum() > 0 else s[val_col].mean()
+    g = d.groupby(["nflId", "half"]).apply(_wm).unstack()
+    g = g.dropna(); g = g[rep_df.groupby("nflId").size().reindex(g.index) >= min_n]
+    if len(g) < 5: return 0.0
+    r = g[0].corr(g[1])
+    r = 0.0 if np.isnan(r) else r
+    return max(0.0, 2 * r / (1 + r))
+
+rel = {
+    "epa":  _split_half_reliability(RATED, "epa_resid"),
+    "stop": _split_half_reliability(RATED, "stop_resid"),
+    "expl": _split_half_reliability(RATED, "expl_resid"),
+    "proc": _split_half_reliability(RATED_STOP.assign(involvement=1.0), "process_learned"),
+}
+rsum = sum(rel.values()) or 1.0
+W = {k: v / rsum for k, v in rel.items()}
+print("Split-half reliability:", {k: round(v, 3) for k, v in rel.items()})
+print("Blend weights:         ", {k: round(v, 3) for k, v in W.items()})
+
+for c in ["epa_s", "stop_s", "expl_s", "proc_s"]:
+    agg[c + "_z"] = (agg[c] - agg[c].mean()) / agg[c].std(ddof=0)
+agg["NRSOE"] = (W["epa"] * agg["epa_s_z"] + W["stop"] * agg["stop_s_z"] +
+                W["expl"] * agg["expl_s_z"] + W["proc"] * agg["proc_s_z"])
+print(f"\nNRSOE: mean={agg['NRSOE'].mean():+.3f}, sd={agg['NRSOE'].std():.3f}, n={len(agg)}")
+```
+
+## Archetype leaderboards
+
+Slot/nickel corners and down safeties carry different run responsibilities, so they get separate
+boards. We also flag players whose process score far outpaces their outcomes — candidates for
+"cleanup" involvement that warrant a film cross-check.
+
+```{python}
+#| label: boards
+agg["archetype"] = np.where(agg["position"].isin(["CB", "DB"]), "Slot/Nickel Corner", "Down Safety")
+slot_board   = agg[agg["archetype"] == "Slot/Nickel Corner"].sort_values("NRSOE", ascending=False)
+safety_board = agg[agg["archetype"] == "Down Safety"].sort_values("NRSOE", ascending=False)
+cols = ["displayName", "position", "n", "NRSOE", "epa_s", "stop_s", "expl_s", "proc_s",
+        "tfl_rate", "in_radius_rate", "explosive_rate"]
+print("=== Top 15 — Slot / Nickel Corners ===")
+print(slot_board.head(15)[cols].round(3).to_string(index=False))
+print("\n=== Top 15 — Down Safeties ===")
+print(safety_board.head(15)[cols].round(3).to_string(index=False))
+
+out_cols = ["nflId", "displayName", "position", "archetype", "n", "n_eff", "n_active",
+            "slotbox_frac", "med_depth", "med_width", "NRSOE",
+            "epa_s", "epa_se", "stop_s", "stop_se", "expl_s", "expl_se", "proc_s", "proc_se",
+            "trig", "close", "lev", "defeat", "finish",
+            "in_radius_rate", "tackle_rate", "tfl_rate", "mean_epa", "run_stop_rate", "explosive_rate"]
+agg[out_cols].round(4).sort_values("NRSOE", ascending=False).to_csv(
+    os.path.join(OUT_DIR, "nrsoe_player_scores.csv"), index=False)
+slot_board[out_cols].round(4).to_csv(
+    os.path.join(OUT_DIR, "slot_corner_run_support_leaderboard.csv"), index=False)
+safety_board[out_cols].round(4).to_csv(
+    os.path.join(OUT_DIR, "down_safety_run_support_leaderboard.csv"), index=False)
+
+# Flag players whose process z-score substantially outpaces their outcome z-score: these are
+# cleanup-involvement candidates — a high tracking-trait score driven by proximity to plays
+# that ran at them rather than by genuine run-fit quality.
+agg["outcome_z_raw"] = ((W["epa"] * agg["epa_s_z"] + W["stop"] * agg["stop_s_z"] +
+                          W["expl"] * agg["expl_s_z"])
+                         / (W["epa"] + W["stop"] + W["expl"]))
+agg["proc_outcome_gap"] = agg["proc_s_z"] - agg["outcome_z_raw"]
+_cleanup = (agg[agg["proc_outcome_gap"] > 1.5]
+            .sort_values("proc_outcome_gap", ascending=False)
+            [["displayName", "position", "archetype", "n", "NRSOE",
+              "proc_s_z", "outcome_z_raw", "proc_outcome_gap",
+              "in_radius_rate", "tackle_rate", "explosive_rate"]])
+print("\n--- Cleanup-involvement audit (process >> outcome; cross-check on film) ---")
+print(_cleanup.round(3).to_string(index=False))
+```
+
+## Validation
+
+We confirm NRSOE moves with the outcomes it should (lower EPA, higher stop rate, fewer explosive
+runs), test stability by scoring the first six weeks against the last three, and surface a Ravens
+watchlist of relevant defenders.
+
+```{python}
+#| label: val-player
+val = agg[["NRSOE", "mean_epa", "run_stop_rate", "explosive_rate"]].corr()["NRSOE"].drop("NRSOE")
+print("Player-level correlations with NRSOE (expect: -EPA, +stop, -explosive):")
+print(val.round(3))
+```
+
+```{python}
+#| label: val-split
+RATED        = RATED.merge(games[["gameId", "week"]], on="gameId", how="left")
+RATED_ACTIVE = RATED_ACTIVE.merge(games[["gameId", "week"]], on="gameId", how="left")
+
+def _score_subset(ro, rp):
+    ro = ro.copy()
+    for _c in ["epa_resid", "stop_resid", "expl_resid"]:
+        ro[f"_iw_{_c}"] = ro["involvement"] * ro[_c]
+    ne = ro.groupby("nflId").apply(_eff_n).rename("n_eff")
+    _ws = (ro.groupby("nflId")
+             .agg(n        =("playId",             "size"),
+                  iw_wsum  =("involvement",         "sum"),
+                  we_num   =("_iw_epa_resid",       "sum"),
+                  ws_num   =("_iw_stop_resid",      "sum"),
+                  wx_num   =("_iw_expl_resid",      "sum"))
+             .join(ne))
+    for _raw, _num in [("we", "we_num"), ("ws", "ws_num"), ("wx", "wx_num")]:
+        _ws[_raw] = _ws[_num] / _ws["iw_wsum"]
+    _ws = _ws.drop(columns=["iw_wsum", "we_num", "ws_num", "wx_num"])
+    rp_stop = rp[rp["run_stop"] == 1]
+    p = rp_stop.groupby("nflId").agg(na=("playId", "size"), wp=("process_learned", "mean"))
+    g = _ws.join(p, how="left").reset_index()
+    g["na"] = g["na"].fillna(0); g["wp"] = g["wp"].fillna(0.0)
+    g = g[g["n"] >= max(15, MIN_RUN_SNAPS // 3)]
+    sigs = {"we": sig_epa, "ws": sig_stop, "wx": sig_expl, "wp": sig_proc}
+    nns  = {"we": "n_eff", "ws": "n_eff", "wx": "n_eff", "wp": "na"}
+    for col in ["we", "ws", "wx", "wp"]:
+        n_eff = g[nns[col]].clip(lower=1)
+        tau2  = max(g[col].var() - (sigs[col] / n_eff).mean(), 1e-6)
+        g[col + "_s"] = (n_eff * tau2) / (n_eff * tau2 + sigs[col]) * g[col]
+    for col in ["we_s", "ws_s", "wx_s", "wp_s"]:
+        g[col + "_z"] = (g[col] - g[col].mean()) / g[col].std(ddof=0)
+    g["NRSOE"] = (W["epa"] * g["we_s_z"] + W["stop"] * g["ws_s_z"] +
+                  W["expl"] * g["wx_s_z"] + W["proc"] * g["wp_s_z"])
+    return g[["nflId", "NRSOE"]]
+
+tr_ = _score_subset(RATED[RATED.week.between(1, 6)], RATED_ACTIVE[RATED_ACTIVE.week.between(1, 6)])
+te_ = _score_subset(RATED[RATED.week.between(7, 9)], RATED_ACTIVE[RATED_ACTIVE.week.between(7, 9)])
+sp  = tr_.merge(te_, on="nflId", suffixes=("_tr", "_te"))
+print(f"Split-sample stability corr(train, test) = {sp['NRSOE_tr'].corr(sp['NRSOE_te']):.3f} "
+      f"on {len(sp)} players")
+```
+
+```{python}
+#| label: ravens
+for name in ["Kyle Hamilton", "Marlon Humphrey", "Kamren Curl", "Derwin James",
+             "Budda Baker", "Jeremy Chinn", "Cooper DeJean", "Christian Benford"]:
+    r = agg[agg["displayName"] == name]
+    if len(r):
+        r = r.iloc[0]
+        print(f"{name:18s} | {r['position']:3s} | reps {int(r['n']):4d} | NRSOE {r['NRSOE']:+.3f} | "
+              f"EPA {r['epa_s']:+.3f} | Stop {r['stop_s']:+.3f} | Expl {r['expl_s']:+.3f} | Proc {r['proc_s']:+.3f}")
+```
+
+## Visualizations
+
+```{python}
+#| label: viz-quadrant
+colors = {"Slot/Nickel Corner": "#2b6cb0", "Down Safety": "#c05621"}
+agg["outcome_axis"] = (W["epa"] * agg["epa_s_z"] + W["stop"] * agg["stop_s_z"] +
+                       W["expl"] * agg["expl_s_z"]) / (W["epa"] + W["stop"] + W["expl"])
+fig, ax = plt.subplots(figsize=(9, 8))
+ax.axhline(0, color="#888", lw=0.8); ax.axvline(0, color="#888", lw=0.8)
+for arch, sub in agg.groupby("archetype"):
+    ax.scatter(sub["proc_s_z"], sub["outcome_axis"], s=20 + sub["n"] / 4,
+               color=colors[arch], alpha=0.75, edgecolor="white", linewidth=0.5, label=arch)
+for _, r in agg.sort_values("NRSOE", ascending=False).head(10).iterrows():
+    ax.annotate(r["displayName"], (r["proc_s_z"], r["outcome_axis"]),
+                fontsize=8, xytext=(4, 4), textcoords="offset points")
+ax.set_xlabel("Process z (tracking traits) → better fit / leverage / block defeat / finish")
+ax.set_ylabel("Outcome z (involvement-weighted) → EPA / stop / explosive prevention over expected")
+ax.set_title("NRSOE: process vs. outcome  (top-right = complete nickel run defender)", fontsize=11)
+ax.legend(loc="lower right", frameon=False)
+plt.tight_layout(); plt.savefig(os.path.join(OUT_DIR, "nrsoe_quadrant.png"), dpi=160); plt.show()
+```
+
+```{python}
+#| label: viz-leaderboard
+top = agg.sort_values("NRSOE", ascending=False).head(15).iloc[::-1]
+fig, ax = plt.subplots(figsize=(9, 7))
+ax.barh(top["displayName"] + " (" + top["position"] + ")", top["NRSOE"],
+        color=top["archetype"].map(colors), edgecolor="white")
+ax.axvline(0, color="#888", lw=0.8)
+ax.set_xlabel("NRSOE (higher = better nickel run support)")
+ax.set_title("Top 15 nickel run defenders by NRSOE", fontsize=11)
+from matplotlib.patches import Patch
+ax.legend(handles=[Patch(color=c, label=a) for a, c in colors.items()],
+          loc="lower right", frameon=False, fontsize=8)
+plt.tight_layout(); plt.savefig(os.path.join(OUT_DIR, "nrsoe_top15.png"), dpi=160); plt.show()
+```
+
+```{python}
+#| label: viz-explosive
+fig, ax = plt.subplots(figsize=(9, 6))
+sc = ax.scatter(agg["expl_s_z"], agg["NRSOE"], s=20 + agg["n"] / 4,
+                c=agg["proc_s_z"], cmap="viridis", edgecolor="white", linewidth=0.5)
+for _, r in agg.sort_values("expl_s_z", ascending=False).head(8).iterrows():
+    ax.annotate(r["displayName"], (r["expl_s_z"], r["NRSOE"]),
+                fontsize=8, xytext=(4, 4), textcoords="offset points")
+ax.axhline(0, color="#888", lw=0.8); ax.axvline(0, color="#888", lw=0.8)
+ax.set_xlabel("Explosive-run prevention over expected (z)")
+ax.set_ylabel("NRSOE"); fig.colorbar(sc, label="process z")
+ax.set_title("Who suppresses the back-breaker that forces a return to base", fontsize=11)
+plt.tight_layout(); plt.savefig(os.path.join(OUT_DIR, "nrsoe_explosive.png"), dpi=160); plt.show()
+```
+
+## External validation against PFF run-defense grades
+
+The most demanding test is agreement with PFF's independent 2022 run-defense grades. The two
+systems should largely agree; where they diverge is where context-specific grading adds value —
+a defender graded on all alignments by PFF may look different when evaluated only in the slot on
+nickel runs.
+
+```{python}
+#| label: viz-pff
+# Name overrides: players listed differently in PFF data vs. BDB displayName
+_NAME_MAP = {"ahmad gardner": "sauce gardner"}
+
+pff_raw  = pd.read_csv(fp("run_defense_summary.csv"))
+_db_pff  = pff_raw[pff_raw["position"].isin(["CB", "S", "FS", "SS", "DB"])].copy()
+_db_pff["name_key"] = _db_pff["player"].str.lower().str.strip()
+
+_agg_pff = agg.copy()
+_agg_pff["name_key"] = _agg_pff["displayName"].str.lower().str.strip()
+_agg_pff["name_key_lkp"] = _agg_pff["name_key"].map(_NAME_MAP).fillna(_agg_pff["name_key"])
+pff_m = (_agg_pff.merge(_db_pff[["name_key", "grades_run_defense", "snap_counts_run"]],
+                         left_on="name_key_lkp", right_on="name_key", how="inner")
+         .drop(columns=["name_key_x", "name_key_y", "name_key_lkp"]))
+print(f"Matched {len(pff_m)} of {len(agg)} NRSOE players to PFF run-defense grades")
+
+r_pff, p_pff = sp_stats.pearsonr(pff_m["NRSOE"], pff_m["grades_run_defense"])
+_slope, _int = np.polyfit(pff_m["NRSOE"], pff_m["grades_run_defense"], 1)
+_xr = np.linspace(pff_m["NRSOE"].min(), pff_m["NRSOE"].max(), 200)
+
+_to_label = (set(pff_m.nlargest(6, "NRSOE").index) |
+             set(pff_m.nsmallest(4, "NRSOE").index) |
+             set(pff_m[pff_m["proc_outcome_gap"] > 1.5].index))
+
+fig, ax = plt.subplots(figsize=(10, 7))
+for arch, sub in pff_m.groupby("archetype"):
+    ax.scatter(sub["NRSOE"], sub["grades_run_defense"],
+               s=20 + sub["n"] / 4, color=colors[arch], alpha=0.78,
+               edgecolor="white", linewidth=0.5, label=arch)
+ax.plot(_xr, _slope * _xr + _int, color="#555", lw=1.5, ls="--", label="OLS fit")
+for idx, row in pff_m.iterrows():
+    if idx in _to_label:
+        ax.annotate(row["displayName"], (row["NRSOE"], row["grades_run_defense"]),
+                    fontsize=8, xytext=(5, 3), textcoords="offset points")
+ax.set_xlabel("NRSOE (higher = better nickel run support over expected)")
+ax.set_ylabel("PFF Run Defense Grade (2022)")
+ax.set_title(
+    f"NRSOE vs. PFF Run Defense Grade  "
+    f"(Pearson r = {r_pff:.3f},  p = {p_pff:.3f},  n = {len(pff_m)})\n"
+    "Caveat: PFF grade reflects all run-defense contexts, not slot alignment exclusively.\n"
+    "A player graded poorly on the boundary (e.g. Apple) may genuinely perform better in slot.",
+    fontsize=9)
+ax.legend(frameon=False, fontsize=9)
+plt.tight_layout()
+plt.savefig(os.path.join(OUT_DIR, "nrsoe_vs_pff_grade.png"), dpi=160)
+plt.show()
+
+print(pff_m[["displayName", "archetype", "NRSOE", "grades_run_defense", "proc_outcome_gap"]]
+      .sort_values("NRSOE", ascending=False)
+      .round(3).to_string(index=False))
+```
+
+## Outputs and limitations
+
+```{python}
+#| label: done
+print("Outputs written to:", OUT_DIR)
+for f in ["nrsoe_player_scores.csv", "slot_corner_run_support_leaderboard.csv",
+          "down_safety_run_support_leaderboard.csv", "nrsoe_quadrant.png",
+          "nrsoe_top15.png", "nrsoe_explosive.png",
+          "nrsoe_vs_pff_grade.png"]:
+    print(" -", f)
+```
+
+- Outcome axes are involvement-weighted means of play-level residuals; single-season signal
+  remains thin, so empirical-Bayes shrinkage is applied with tau² estimated on the raw scale.
+- Role and leverage are inferred from tracking geometry; without play-call data, gap and contain
+  assignments are approximated.
+- Personnel is a DB-count proxy; a hybrid box safety listed as a linebacker is not flagged as the
+  fifth DB.
+- Block defeat uses nearest-blocker geometry rather than charted assignments; the engaged-blocker
+  filter reduces but does not remove play-design confounding.
+- Front strength is controlled with a tracking-derived box count rather than a full joint estimate
+  of all front-seven effects.
+- All weeks fall within one season, so year-over-year stability is untested.
+- The EDA personnel split depends on `defense_personnel` coverage in nflverse participation data;
+  seasons with thin coverage will simply contribute fewer plays to each chart.
