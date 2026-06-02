@@ -1,10 +1,6 @@
-# Nickel Run Support Over Expected (NRSOE)
-**Baltimore Ravens — Data Scientist Applicant Project 2026**
-*Asa Arnold | University of Notre Dame, M.S. Business Analytics (Sports Analytics)*
+Data can be accessed at the following link 
 
----
-
-## Overview
+https://baltravens-my.sharepoint.com/:f:/r/personal/derrick_yam_ravens_nfl_net/Documents/Important%20Ravens/Resumes/Data%20Scientist%202026/Project%20Data/nfl-big-data-bowl-2025?csf=1&web=1&e=ZP4uEH 
 
 Nickel personnel is on the field for roughly half of all NFL run plays. Despite that, most evaluation systems grade run defense as a monolithic skill across all alignments. NRSOE is a tracking-based metric that isolates how well individual slot corners and box safeties perform their run-defense assignments specifically when the defense is in a five-defensive-back package.
 
